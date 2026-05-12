@@ -28,6 +28,7 @@ jSidekiq is a core-first Java background job runtime backed by Valkey/Redis.
 - Lua-backed enqueue, schedule, fetch, ack, retry/dead failure handling, due-job movement, and stuck-job requeue.
 - Worker runtime with bounded concurrency and processing leases.
 - Scheduler runtime for scheduled/retry/stuck jobs.
+- Redisson core factory for simple non-Spring startup from a Redis URL.
 - Spring Boot autoconfiguration and starter.
 - Testcontainers-backed Valkey integration tests.
 
@@ -35,7 +36,7 @@ Deferred intentionally: dashboard, actuator, unique jobs, rate limiting, cron, b
 
 ## Core Usage
 
-Use the core API when you want to run jSidekiq without Spring Boot auto-configuration, or when you want full control over the backend, runtime lifecycle, and handler registry.
+Use the core API when you want to run jSidekiq without Spring Boot auto-configuration. The Redisson module provides a small factory for the common case, while still exposing the full lower-level API when you need it.
 
 Add the core runtime pieces:
 
@@ -63,18 +64,71 @@ public final class SendEmailJob implements JobHandler<SendEmailPayload> {
 }
 ```
 
-Wire the backend, registry, client, worker, and scheduler explicitly:
+Start jSidekiq with a Redis URL and the jobs you want to register:
+
+```java
+List<RegisteredJob<?>> jobs = List.of(
+        RedissonJSidekiq.job(SendEmailJob.class, SendEmailPayload.class, new SendEmailJob()),
+        RedissonJSidekiq.job(ResizeImageJob.class, ResizeImagePayload.class, new ResizeImageJob()),
+        RedissonJSidekiq.job(GenerateInvoiceJob.class, GenerateInvoicePayload.class, new GenerateInvoiceJob())
+);
+
+try (JSidekiqRuntime runtime = RedissonJSidekiq.create(
+        "redis://localhost:6379",
+        jobs.toArray(RegisteredJob[]::new)
+).start()) {
+    JobClient jobClient = runtime.client();
+    jobClient.enqueue(SendEmailJob.class, new SendEmailPayload(userId));
+    jobClient.performIn(ResizeImageJob.class, new ResizeImagePayload(imageId), Duration.ofSeconds(30));
+}
+```
+
+Use the builder when you want to override defaults:
+
+```java
+try (JSidekiqRuntime runtime = RedissonJSidekiq.builder("redis://localhost:6379")
+        .namespace("jsidekiq:myapp")
+        .queue("critical", 5)
+        .queue("default", 1)
+        .concurrency(8)
+        .lease(Duration.ofMinutes(10))
+        .schedulerPollInterval(Duration.ofSeconds(1))
+        .register(SendEmailJob.class, SendEmailPayload.class, new SendEmailJob(), "critical", 3)
+        .register(ResizeImageJob.class, ResizeImagePayload.class, new ResizeImageJob(), "media", 5)
+        .register(GenerateInvoiceJob.class, GenerateInvoicePayload.class, new GenerateInvoiceJob(), "default", 3)
+        .build()
+        .start()) {
+    runtime.client().enqueue(SendEmailJob.class, new SendEmailPayload(userId));
+}
+```
+
+The simple factory uses these defaults:
+
+```text
+namespace = jsidekiq:default
+queues = default:1
+concurrency = 4
+lease = 5m
+idle sleep = 200ms
+graceful timeout = 30s
+scheduler poll interval = 1s
+scheduler batch size = 100
+serializer = Jackson ObjectMapper
+retry = Sidekiq-like retry policy
+job lock = disabled by default
+```
+
+For full control, you can still wire every component manually:
 
 ```java
 Config redisConfig = new Config();
 redisConfig.useSingleServer().setAddress("redis://localhost:6379");
-
 RedissonClient redisson = Redisson.create(redisConfig);
+
 JobBackend backend = new RedissonJobBackend(redisson, "jsidekiq:myapp");
 JobSerializer serializer = new JacksonJobSerializer(new ObjectMapper());
-
 JobRegistry registry = new JobRegistry();
-registry.register(new RegisteredJob<>(
+registry.register(RedissonJSidekiq.job(
         SendEmailJob.class,
         SendEmailPayload.class,
         new SendEmailJob(),
@@ -109,7 +163,22 @@ workerRuntime.start();
 schedulerRuntime.start();
 ```
 
-Enqueue immediate or scheduled work:
+Handler-level Redis locks are optional and disabled by default. Keep the lock policy in registration so the handler stays focused on business logic:
+
+```java
+RedissonJSidekiq.job(
+        SendEmailJob.class,
+        SendEmailPayload.class,
+        new SendEmailJob(),
+        "mailers",
+        5,
+        JobLock.redis(payload -> "send-email:" + payload.userId(), Duration.ofMinutes(10))
+)
+```
+
+The lock key is computed from the deserialized payload. If another worker already holds the lock, the handler is not called and the job is marked `SKIPPED`; it is not retried and does not consume a retry attempt. The Redis lock is released after `handle` returns and also expires automatically after its TTL if the process dies.
+
+The client supports immediate or scheduled work:
 
 ```java
 jobClient.enqueue(SendEmailJob.class, new SendEmailPayload(userId));
@@ -117,7 +186,7 @@ jobClient.performIn(SendEmailJob.class, new SendEmailPayload(userId), Duration.o
 jobClient.performAt(SendEmailJob.class, new SendEmailPayload(userId), Instant.now().plusSeconds(3600));
 ```
 
-On shutdown, stop the runtimes and close Redisson:
+When manually wiring, stop the runtimes and close Redisson on shutdown:
 
 ```java
 schedulerRuntime.close();
@@ -209,4 +278,4 @@ If using a real Java 21 install:
 JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH="$JAVA_HOME/bin:$PATH" mvn -B verify
 ```
 
-The current suite covers serializer behavior, retry policy, queue selection, job registry lookup, worker runtime success/failure handling, scheduler ticks, Lua-backed enqueue/fetch/ack/fail/scheduled/retry/stuck recovery, duplicate job rejection, wrong-worker protection, and the Spring Boot example executing a real handler against Valkey.
+The current suite covers serializer behavior, retry policy, queue selection, job registry lookup, worker runtime success/failure handling, scheduler ticks, Lua-backed enqueue/fetch/ack/fail/scheduled/retry/stuck recovery, duplicate job rejection, wrong-worker protection, the Redisson core factory, and the Spring Boot example executing a real handler against Valkey.

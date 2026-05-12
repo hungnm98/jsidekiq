@@ -74,6 +74,20 @@ class RedissonJobBackendTest {
     }
 
     @Test
+    void skipLockedMarksJobAsSkipped() {
+        Instant now = Instant.parse("2026-05-13T00:00:00Z");
+        backend.enqueue(JobEnvelope.queued("jid-skip-lock", "default", "ExampleJob", "{}", 10, now));
+        backend.fetch(List.of("default"), "worker-1", now, Duration.ofMinutes(5)).orElseThrow();
+
+        backend.skipLocked("jid-skip-lock", "worker-1", now.plusSeconds(1), "LOCKED:example");
+
+        JobEnvelope envelope = backend.load("jid-skip-lock").orElseThrow();
+        assertEquals(JobStatus.SKIPPED, envelope.status());
+        assertEquals("LOCKED:example", envelope.lastError());
+        assertEquals(now.plusSeconds(1), envelope.finishedAt());
+    }
+
+    @Test
     void failRejectsJobThatIsNotProcessing() {
         Instant now = Instant.parse("2026-05-13T00:00:00Z");
         backend.enqueue(JobEnvelope.queued("jid-not-processing", "default", "ExampleJob", "{}", 10, now));

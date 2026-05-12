@@ -14,6 +14,8 @@ public interface JobBackend {
 
     void ackSuccess(String jid, String workerId, Instant now, boolean deleteOnSuccess);
 
+    void skipLocked(String jid, String workerId, Instant now, String reason);
+
     FailureResult fail(String jid, String workerId, Instant now, Optional<Instant> retryAt, String error);
 
     List<String> moveDueScheduled(Instant now, int limit);

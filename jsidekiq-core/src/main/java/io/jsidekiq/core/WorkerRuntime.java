@@ -16,6 +16,7 @@ public final class WorkerRuntime implements AutoCloseable {
     private final JobRegistry registry;
     private final JobSerializer serializer;
     private final RetryPolicy retryPolicy;
+    private final JobLockBackend lockBackend;
     private final WeightedQueueSelector queueSelector;
     private final Clock clock;
     private final String workerId;
@@ -40,10 +41,28 @@ public final class WorkerRuntime implements AutoCloseable {
             Duration idleSleep,
             Duration gracefulTimeout
     ) {
+        this(backend, registry, serializer, retryPolicy, new NoopJobLockBackend(), queueSelector, clock, concurrency,
+                lease, idleSleep, gracefulTimeout);
+    }
+
+    public WorkerRuntime(
+            JobBackend backend,
+            JobRegistry registry,
+            JobSerializer serializer,
+            RetryPolicy retryPolicy,
+            JobLockBackend lockBackend,
+            WeightedQueueSelector queueSelector,
+            Clock clock,
+            int concurrency,
+            Duration lease,
+            Duration idleSleep,
+            Duration gracefulTimeout
+    ) {
         this.backend = backend;
         this.registry = registry;
         this.serializer = serializer;
         this.retryPolicy = retryPolicy;
+        this.lockBackend = lockBackend;
         this.queueSelector = queueSelector;
         this.clock = clock;
         this.workerId = UUID.randomUUID().toString();
@@ -67,7 +86,17 @@ public final class WorkerRuntime implements AutoCloseable {
             if (!acquirePermit()) {
                 return;
             }
-            Optional<FetchedJob> fetched = backend.fetch(queueSelector.nextFetchOrder(), workerId, clock.instant(), lease);
+            Optional<FetchedJob> fetched;
+            try {
+                fetched = backend.fetch(queueSelector.nextFetchOrder(), workerId, clock.instant(), lease);
+            } catch (RuntimeException e) {
+                permits.release();
+                if (!running.get()) {
+                    return;
+                }
+                sleep(idleSleep);
+                continue;
+            }
             if (fetched.isEmpty()) {
                 permits.release();
                 sleep(idleSleep);
@@ -99,8 +128,20 @@ public final class WorkerRuntime implements AutoCloseable {
         try {
             RegisteredJob job = registry.require(envelope.handlerClass());
             Object payload = serializer.deserialize(envelope.payloadJson(), job.payloadType());
-            job.handler().handle(payload);
-            backend.ackSuccess(envelope.jid(), workerId, clock.instant(), true);
+            Optional<String> lockKey = job.lock().key(payload);
+            if (lockKey.isPresent()) {
+                try (LockLease lock = lockBackend.tryAcquire(lockKey.get(), job.lock().ttl())) {
+                    if (!lock.acquired()) {
+                        backend.skipLocked(envelope.jid(), workerId, clock.instant(), "LOCKED:" + lockKey.get());
+                        return;
+                    }
+                    job.handler().handle(payload);
+                    backend.ackSuccess(envelope.jid(), workerId, clock.instant(), true);
+                }
+            } else {
+                job.handler().handle(payload);
+                backend.ackSuccess(envelope.jid(), workerId, clock.instant(), true);
+            }
         } catch (Exception e) {
             Instant now = clock.instant();
             Optional<Duration> delay = retryPolicy.nextDelay(envelope.retryCount(), envelope.maxRetries());

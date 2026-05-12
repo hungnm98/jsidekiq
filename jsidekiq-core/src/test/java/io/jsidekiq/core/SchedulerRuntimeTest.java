@@ -57,6 +57,10 @@ class SchedulerRuntimeTest {
         }
 
         @Override
+        public void skipLocked(String jid, String workerId, Instant now, String reason) {
+        }
+
+        @Override
         public FailureResult fail(String jid, String workerId, Instant now, Optional<Instant> retryAt, String error) {
             return FailureResult.DEAD;
         }

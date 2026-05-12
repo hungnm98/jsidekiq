@@ -6,5 +6,6 @@ public enum JobStatus {
     PROCESSING,
     RETRY_SCHEDULED,
     DONE,
+    SKIPPED,
     DEAD
 }

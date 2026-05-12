@@ -9,6 +9,7 @@ public final class LuaScripts {
     public static final String SCHEDULE = load("schedule.lua");
     public static final String FETCH = load("fetch.lua");
     public static final String ACK_SUCCESS = load("ack_success.lua");
+    public static final String SKIP_LOCKED = load("skip_locked.lua");
     public static final String FAIL = load("fail.lua");
     public static final String MOVE_DUE = load("move_due.lua");
     public static final String REQUEUE_STUCK = load("requeue_stuck.lua");

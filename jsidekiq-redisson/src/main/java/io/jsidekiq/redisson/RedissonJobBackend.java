@@ -72,6 +72,14 @@ public final class RedissonJobBackend implements JobBackend {
     }
 
     @Override
+    public void skipLocked(String jid, String workerId, Instant now, String reason) {
+        scripts.eval(LuaScripts.SKIP_LOCKED,
+                List.of(jobKey(jid), processingKey(), statsKey()),
+                List.of(jid, workerId, millis(now), reason == null ? "LOCKED" : reason),
+                ScriptReturnType.INTEGER);
+    }
+
+    @Override
     public FailureResult fail(String jid, String workerId, Instant now, Optional<Instant> retryAt, String error) {
         String result = scripts.eval(LuaScripts.FAIL,
                 List.of(jobKey(jid), processingKey(), retryKey(), deadKey(), statsKey()),

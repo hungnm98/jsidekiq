@@ -57,12 +57,53 @@ class WorkerRuntimeTest {
         assertTrue(backend.retryAt.isPresent());
     }
 
+    @Test
+    void unavailableJobLockSkipsWithoutRunningHandler() throws Exception {
+        var backend = new FakeBackend();
+        var registry = new JobRegistry();
+        var handled = new AtomicInteger();
+        registry.register(new RegisteredJob<>(
+                LockingJob.class,
+                Payload.class,
+                new LockingJob(handled),
+                "default",
+                3,
+                JobLock.redis(payload -> "lock:" + payload.value(), Duration.ofMinutes(1))
+        ));
+        backend.add(JobEnvelope.queued("jid-3", "default", LockingJob.class.getName(),
+                serializer.serialize(new Payload("same-key")), 3, now));
+
+        try (var runtime = runtime(backend, registry, (key, ttl) -> new LockLease() {
+            @Override
+            public boolean acquired() {
+                return false;
+            }
+
+            @Override
+            public void close() {
+            }
+        })) {
+            runtime.start();
+            assertTrue(backend.skippedLatch.await(5, TimeUnit.SECONDS));
+        }
+
+        assertEquals(0, handled.get());
+        assertEquals(List.of("jid-3"), backend.skipped);
+        assertEquals("LOCKED:lock:same-key", backend.skipReason);
+        assertEquals(null, backend.failureResult);
+    }
+
     private WorkerRuntime runtime(FakeBackend backend, JobRegistry registry) {
+        return runtime(backend, registry, new NoopJobLockBackend());
+    }
+
+    private WorkerRuntime runtime(FakeBackend backend, JobRegistry registry, JobLockBackend lockBackend) {
         return new WorkerRuntime(
                 backend,
                 registry,
                 serializer,
                 new SidekiqRetryPolicy(new SidekiqRetryPolicyTest.FixedRandom()),
+                lockBackend,
                 new WeightedQueueSelector(List.of(new QueueDefinition("default", 1))),
                 clock,
                 1,
@@ -95,12 +136,28 @@ class WorkerRuntimeTest {
         }
     }
 
+    static final class LockingJob implements JobHandler<Payload> {
+        private final AtomicInteger handled;
+
+        LockingJob(AtomicInteger handled) {
+            this.handled = handled;
+        }
+
+        @Override
+        public void handle(Payload payload) {
+            handled.incrementAndGet();
+        }
+    }
+
     static final class FakeBackend implements JobBackend {
         private final Queue<JobEnvelope> jobs = new ArrayDeque<>();
         private final List<String> acked = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final List<String> skipped = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final CountDownLatch failedLatch = new CountDownLatch(1);
+        private final CountDownLatch skippedLatch = new CountDownLatch(1);
         private volatile Optional<Instant> retryAt = Optional.empty();
         private volatile FailureResult failureResult;
+        private volatile String skipReason;
 
         void add(JobEnvelope envelope) {
             jobs.add(envelope);
@@ -127,6 +184,13 @@ class WorkerRuntimeTest {
         @Override
         public void ackSuccess(String jid, String workerId, Instant now, boolean deleteOnSuccess) {
             acked.add(jid);
+        }
+
+        @Override
+        public void skipLocked(String jid, String workerId, Instant now, String reason) {
+            skipped.add(jid);
+            skipReason = reason;
+            skippedLatch.countDown();
         }
 
         @Override

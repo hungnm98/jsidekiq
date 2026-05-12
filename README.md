@@ -33,7 +33,99 @@ jSidekiq is a core-first Java background job runtime backed by Valkey/Redis.
 
 Deferred intentionally: dashboard, actuator, unique jobs, rate limiting, cron, batches, OpenTelemetry, and full dashboard auth.
 
-## Usage
+## Core Usage
+
+Use the core API when you want to run jSidekiq without Spring Boot auto-configuration, or when you want full control over the backend, runtime lifecycle, and handler registry.
+
+Add the core runtime pieces:
+
+```xml
+<dependency>
+  <groupId>io.jsidekiq</groupId>
+  <artifactId>jsidekiq-core</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+</dependency>
+<dependency>
+  <groupId>io.jsidekiq</groupId>
+  <artifactId>jsidekiq-redisson</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+</dependency>
+```
+
+Define a plain job handler:
+
+```java
+public final class SendEmailJob implements JobHandler<SendEmailPayload> {
+    @Override
+    public void handle(SendEmailPayload payload) {
+        // send email
+    }
+}
+```
+
+Wire the backend, registry, client, worker, and scheduler explicitly:
+
+```java
+Config redisConfig = new Config();
+redisConfig.useSingleServer().setAddress("redis://localhost:6379");
+
+RedissonClient redisson = Redisson.create(redisConfig);
+JobBackend backend = new RedissonJobBackend(redisson, "jsidekiq:myapp");
+JobSerializer serializer = new JacksonJobSerializer(new ObjectMapper());
+
+JobRegistry registry = new JobRegistry();
+registry.register(new RegisteredJob<>(
+        SendEmailJob.class,
+        SendEmailPayload.class,
+        new SendEmailJob(),
+        "default",
+        3
+));
+
+Clock clock = Clock.systemUTC();
+JobClient jobClient = new DefaultJobClient(backend, registry, serializer, clock);
+
+WorkerRuntime workerRuntime = new WorkerRuntime(
+        backend,
+        registry,
+        serializer,
+        new SidekiqRetryPolicy(RandomGenerator.getDefault()),
+        new WeightedQueueSelector(List.of(new QueueDefinition("default", 1))),
+        clock,
+        4,
+        Duration.ofMinutes(5),
+        Duration.ofMillis(200),
+        Duration.ofSeconds(30)
+);
+
+SchedulerRuntime schedulerRuntime = new SchedulerRuntime(
+        backend,
+        clock,
+        Duration.ofSeconds(1),
+        100
+);
+
+workerRuntime.start();
+schedulerRuntime.start();
+```
+
+Enqueue immediate or scheduled work:
+
+```java
+jobClient.enqueue(SendEmailJob.class, new SendEmailPayload(userId));
+jobClient.performIn(SendEmailJob.class, new SendEmailPayload(userId), Duration.ofMinutes(5));
+jobClient.performAt(SendEmailJob.class, new SendEmailPayload(userId), Instant.now().plusSeconds(3600));
+```
+
+On shutdown, stop the runtimes and close Redisson:
+
+```java
+schedulerRuntime.close();
+workerRuntime.close();
+redisson.shutdown();
+```
+
+## Spring Boot Usage
 
 Add the starter:
 
@@ -45,7 +137,7 @@ Add the starter:
 </dependency>
 ```
 
-Define a job:
+Define a Spring-managed job:
 
 ```java
 @Component
@@ -58,7 +150,7 @@ public final class SendEmailJob implements JobHandler<SendEmailPayload> {
 }
 ```
 
-Enqueue work:
+Inject `JobClient` anywhere in the app and enqueue work:
 
 ```java
 jobClient.enqueue(SendEmailJob.class, new SendEmailPayload(userId));
@@ -66,7 +158,7 @@ jobClient.performIn(SendEmailJob.class, new SendEmailPayload(userId), Duration.o
 jobClient.performAt(SendEmailJob.class, new SendEmailPayload(userId), Instant.now().plusSeconds(3600));
 ```
 
-Minimal configuration:
+Minimal Spring configuration:
 
 ```yaml
 jsidekiq:
@@ -82,6 +174,26 @@ jsidekiq:
   scheduler:
     poll-interval: 1s
 ```
+
+## Recovery Behavior
+
+Implemented:
+
+- If a worker process stops while a job is `PROCESSING`, the job remains in the processing zset with a `leaseUntil` timestamp.
+- `SchedulerRuntime` calls `requeueStuck`, which moves expired processing jobs back to their original ready queue.
+- Success ack and failure transitions validate both current state and `workerId`, so a different worker cannot ack or fail a claimed job.
+- Failed jobs either move to the retry zset with a due timestamp or to the dead zset when retry is exhausted.
+- Scheduled and retry jobs keep their original queue and move back to the ready queue when due.
+
+Not implemented yet:
+
+- Manual dashboard/API “kill job” action.
+- Active cancellation of a currently running Java thread.
+- Heartbeat extension for jobs that legitimately run longer than the initial lease.
+- Graceful dead-lettering for jobs abandoned repeatedly after a configurable stuck retry limit.
+- Pause/resume queues, unique jobs, rate limiting, and operational dashboard actions.
+
+For the current P0, a stopped worker process is covered by lease expiry plus stuck-job requeue. A user/admin “kill job” workflow is not covered yet.
 
 ## Verification
 

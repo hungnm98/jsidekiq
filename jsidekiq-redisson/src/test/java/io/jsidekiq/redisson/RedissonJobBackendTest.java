@@ -3,6 +3,7 @@ package io.jsidekiq.redisson;
 import io.jsidekiq.core.FailureResult;
 import io.jsidekiq.core.JobEnvelope;
 import io.jsidekiq.core.JobStatus;
+import io.jsidekiq.redis.ScriptReturnType;
 import io.jsidekiq.test.ValkeyContainer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -74,6 +75,17 @@ class RedissonJobBackendTest {
     }
 
     @Test
+    void skipLockedRejectsWrongWorker() {
+        Instant now = Instant.parse("2026-05-13T00:00:00Z");
+        backend.enqueue(JobEnvelope.queued("jid-skip-wrong-worker", "default", "ExampleJob", "{}", 10, now));
+        backend.fetch(List.of("default"), "worker-1", now, Duration.ofMinutes(5)).orElseThrow();
+
+        assertThrows(RuntimeException.class, () ->
+                backend.skipLocked("jid-skip-wrong-worker", "worker-2", now.plusSeconds(1), "LOCKED:example"));
+        assertEquals(JobStatus.PROCESSING, backend.load("jid-skip-wrong-worker").orElseThrow().status());
+    }
+
+    @Test
     void skipLockedMarksJobAsSkipped() {
         Instant now = Instant.parse("2026-05-13T00:00:00Z");
         backend.enqueue(JobEnvelope.queued("jid-skip-lock", "default", "ExampleJob", "{}", 10, now));
@@ -95,6 +107,18 @@ class RedissonJobBackendTest {
         assertThrows(RuntimeException.class, () ->
                 backend.fail("jid-not-processing", "worker-1", now, Optional.empty(), "boom"));
         assertEquals(JobStatus.QUEUED, backend.load("jid-not-processing").orElseThrow().status());
+    }
+
+    @Test
+    void loadReturnsEmptyForMissingJob() {
+        assertTrue(backend.load("missing").isEmpty());
+    }
+
+    @Test
+    void scriptExecutorMapsBooleanReturnType() {
+        var executor = new RedissonScriptExecutor(redisson);
+
+        assertEquals(Boolean.TRUE, executor.eval("return true", List.of(), List.of(), ScriptReturnType.BOOLEAN));
     }
 
     @Test
